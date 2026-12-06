@@ -24,6 +24,11 @@ import urllib.parse
 from bs4 import BeautifulSoup
 from curl_cffi import requests
 
+try:
+    import admin_panel
+except Exception:
+    admin_panel = None
+
 PORT = int(os.environ.get("PROXY_PORT", "8192"))
 CANONICAL_ORIGIN = os.environ.get("SOURCE_A_URL", "https://example-source.com")
 SITE_BASE = os.environ.get("SOURCE_A_SITE_BASE", CANONICAL_ORIGIN).rstrip("/")
@@ -1377,6 +1382,11 @@ class ProxyServiceHandler(http.server.BaseHTTPRequestHandler):
         head_only: bool = False,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
+        if admin_panel is not None:
+            try:
+                admin_panel.record_request(urllib.parse.urlparse(self.path).path, status)
+            except Exception:
+                pass
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -1417,6 +1427,21 @@ class ProxyServiceHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path == "/health":
             self._send_bytes(200, "text/plain", b"OK", head_only=head_only)
             return
+
+        if admin_panel is not None and (parsed.path == "/status" or parsed.path == "/admin" or parsed.path.startswith("/admin/")):
+            if admin_panel.handle_admin_request(
+                self,
+                method,
+                parsed,
+                qs,
+                base_dir=BASE_DIR,
+                cache_dir=CACHE_DIR,
+                extensions_dir=EXTENSIONS_DIR,
+                loaded_modules=_PLUGIN_MODULES,
+                port=PORT,
+                head_only=head_only,
+            ):
+                return
 
         if dispatch_extension_plugins(self, method, parsed, qs):
             return

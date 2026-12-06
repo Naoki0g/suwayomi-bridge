@@ -29,11 +29,13 @@ VPS_WARP_PORT="${VPS_WARP_PORT:-1080}"
 mkdir -p "$TMPDIR" "$PROXY_CACHE_DIR" "$BASE/logs"
 
 ensure_runtime_files() {
-    if [ ! -s /sdcard/dns.conf ]; then
-        printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > /sdcard/dns.conf 2>/dev/null
-    fi
-    if [ ! -s /sdcard/pwd ]; then
-        printf "root:x:0:0:root:%s:/system/bin/sh\nshell:x:2000:2000:shell:%s:/system/bin/sh\n" "$BASE" "$BASE" > /sdcard/pwd 2>/dev/null
+    if [ -d /sdcard ] && [ -w /sdcard ]; then
+        if [ ! -s /sdcard/dns.conf ]; then
+            printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > /sdcard/dns.conf 2>/dev/null
+        fi
+        if [ ! -s /sdcard/pwd ]; then
+            printf "root:x:0:0:root:%s:/system/bin/sh\nshell:x:2000:2000:shell:%s:/system/bin/sh\n" "$BASE" "$BASE" > /sdcard/pwd 2>/dev/null
+        fi
     fi
     chmod 600 "$VPS_SSH_KEY" 2>/dev/null
     dumpsys deviceidle disable >/dev/null 2>&1
