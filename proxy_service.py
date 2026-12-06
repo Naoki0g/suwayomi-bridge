@@ -64,6 +64,7 @@ CAPITULO_HEADERS = {
 }
 
 CHAPTER_CIPHER_KEY = "CvqaUvz9fNSJn9nQrcPabDJaaRm2usjT"
+CHAPTER_READ_ENDPOINT = "/models/capitulo/__xtron__capitulos__read.php"
 _CORE_KEYS_LOCK = threading.Lock()
 _LAST_MANGA_CORE_URL = ""
 _LAST_CAPITULO_CORE_URL = ""
@@ -345,8 +346,8 @@ def decode_meta_v4(encoded: str, cipher_key: str | None = None) -> str:
 
 
 def refresh_core_keys_from_js(sess: requests.Session, html: str, page_url: str, surface: str, force: bool = False) -> bool:
-    """Extract X-Verification-Key-1/2, X-Client-Signature, and cipher_key from manga/capitulo core.js if rotated."""
-    global _LAST_MANGA_CORE_URL, _LAST_CAPITULO_CORE_URL, CHAPTER_CIPHER_KEY
+    """Extract X-Verification-Key-1/2, X-Client-Signature, cipher_key, and read endpoint from core.js if rotated."""
+    global _LAST_MANGA_CORE_URL, _LAST_CAPITULO_CORE_URL, CHAPTER_CIPHER_KEY, CHAPTER_READ_ENDPOINT
     pat = (
         rf"{re.escape(PATH_PREFIX)}/pages/manga/manga\.[^\"'\s>]+\.core\.js"
         if surface == "manga"
@@ -366,6 +367,8 @@ def refresh_core_keys_from_js(sess: requests.Session, html: str, page_url: str, 
                 return False
             node_script = (
                 "let fs=require('fs'),js=fs.readFileSync(0,'utf8'),orig=String.fromCharCode,b='';"
+                "js=js.replace(/let\\s+([A-Za-z0-9_$]+)=([A-Za-z0-9_$]+)\\(S,undefined,[^)]+\\);S=null;/,"
+                "'let __sLen=S.length;let $1=$2(S,undefined,0);S=null;for(let __k=0;__k<__sLen;__k++){try{$1(__k);}catch(e){}}return;');"
                 "String.fromCharCode=function(...a){let r=orig.apply(this,a);b+=r;return r;};"
                 "globalThis.window=globalThis;globalThis.self=globalThis;"
                 "try{(0,eval)(js);}catch(e){}"
@@ -376,9 +379,10 @@ def refresh_core_keys_from_js(sess: requests.Session, html: str, page_url: str, 
                 input=resp.text,
                 text=True,
                 capture_output=True,
-                timeout=12,
+                timeout=15,
             )
             out = proc.stdout or ""
+            updated = False
             m_keys = re.search(
                 r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})X-Verification-Key-1"
                 r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})X-Verification-Key-2"
@@ -386,22 +390,28 @@ def refresh_core_keys_from_js(sess: requests.Session, html: str, page_url: str, 
                 r"(?:([A-Za-z0-9]{16,64})cipher_key)?",
                 out,
             )
-            if not m_keys:
-                return False
-            k1, k2, sig, ckey = m_keys.group(1), m_keys.group(2), m_keys.group(3), m_keys.group(4)
-            if surface == "manga":
-                MANGA_HEADERS["X-Verification-Key-1"] = k1
-                MANGA_HEADERS["X-Verification-Key-2"] = k2
-                MANGA_HEADERS["X-Client-Signature"] = sig
-                _LAST_MANGA_CORE_URL = core_url
-            else:
-                CAPITULO_HEADERS["X-Verification-Key-1"] = k1
-                CAPITULO_HEADERS["X-Verification-Key-2"] = k2
-                CAPITULO_HEADERS["X-Client-Signature"] = sig
-                if ckey:
-                    CHAPTER_CIPHER_KEY = ckey
-                _LAST_CAPITULO_CORE_URL = core_url
-            return True
+            if m_keys:
+                k1, k2, sig, ckey = m_keys.group(1), m_keys.group(2), m_keys.group(3), m_keys.group(4)
+                if surface == "manga":
+                    MANGA_HEADERS["X-Verification-Key-1"] = k1
+                    MANGA_HEADERS["X-Verification-Key-2"] = k2
+                    MANGA_HEADERS["X-Client-Signature"] = sig
+                    _LAST_MANGA_CORE_URL = core_url
+                else:
+                    CAPITULO_HEADERS["X-Verification-Key-1"] = k1
+                    CAPITULO_HEADERS["X-Verification-Key-2"] = k2
+                    CAPITULO_HEADERS["X-Client-Signature"] = sig
+                    if ckey:
+                        CHAPTER_CIPHER_KEY = ckey
+                    _LAST_CAPITULO_CORE_URL = core_url
+                updated = True
+            if surface != "manga":
+                m_ep = re.search(r"/models/capitulo/[A-Za-z0-9_.-]+capitulos__read\.php", out)
+                if m_ep:
+                    CHAPTER_READ_ENDPOINT = m_ep.group(0)
+                    _LAST_CAPITULO_CORE_URL = core_url
+                    updated = True
+            return updated
         except Exception as exc:
             print(f"[core-keys] Failed to refresh {surface} keys: {exc}", file=sys.stderr, flush=True)
             return False
@@ -1180,7 +1190,7 @@ def handle_chapter_pages(target_url: str, host_header: str) -> list[str]:
         }
     )
 
-    read_url = f"{SITE_BASE}{PATH_PREFIX}/models/capitulo/__stron__capitulos__read.php"
+    read_url = f"{SITE_BASE}{PATH_PREFIX}{CHAPTER_READ_ENDPOINT}"
     headers = {
         **CAPITULO_HEADERS,
         "Referer": full_url,
@@ -1204,13 +1214,17 @@ def handle_chapter_pages(target_url: str, host_header: str) -> list[str]:
         form_data["challenge"] = raw_challenge
 
     read_resp = sess.post(read_url, headers=headers, data=form_data, timeout=20)
-    if read_resp.status_code == 403:
+    read_final_url = str(getattr(read_resp, "url", "") or "")
+    read_ctype = (read_resp.headers.get("content-type") or "").lower()
+    if (
+        read_resp.status_code in (403, 404)
+        or "/manutencao/block.php" in read_final_url
+        or "text/html" in read_ctype
+    ):
         if refresh_core_keys_from_js(sess, page_resp.text, full_url, "capitulo", force=True):
             headers.update(CAPITULO_HEADERS)
+            read_url = f"{SITE_BASE}{PATH_PREFIX}{CHAPTER_READ_ENDPOINT}"
             read_resp = sess.post(read_url, headers=headers, data=form_data, timeout=20)
-    if read_resp.status_code == 404:
-        legacy_url = f"{SITE_BASE}{PATH_PREFIX}/models/capitulo/__tron__capitulos__read.php"
-        read_resp = sess.post(legacy_url, headers=headers, data=form_data, timeout=20)
     check_http_response(read_resp, is_html=False)
     read_json = read_resp.json()
     check_api_payload(read_json)
